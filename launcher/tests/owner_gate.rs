@@ -1,10 +1,14 @@
-//! The owner gate from the outside: with no account that owns Minecraft: Java Edition in the
-//! launcher, neither `horizon-launcher play` nor the MCP server's play starts the game.
+//! The launch gate from the outside, in this full-offline build: with no account that owns
+//! Minecraft: Java Edition in the launcher, neither `horizon-launcher play` nor the MCP
+//! server's play is refused for the account — both pass sign-in offline and stop at the
+//! prepared-files check, and `prepare --download` downloads from Mojang ownerless.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-const REFUSED: &str = "Sign in with a Microsoft account that owns Minecraft: Java Edition to play.";
+/// The account refusal the gate used to answer with; play must no longer say this.
+const ACCOUNT_REFUSAL: &str =
+    "Sign in with a Microsoft account that owns Minecraft: Java Edition to play.";
 
 /// Fresh homes with one installed (not prepared) version and an offline name from an older
 /// launcher, as a player who played offline before the gate has.
@@ -44,22 +48,28 @@ fn text(out: &Output) -> String {
 }
 
 #[test]
-fn the_cli_refuses_to_play_without_an_owner() {
+fn the_cli_plays_offline_without_an_owner() {
     let root = home("cli");
     let out = launcher(&root, &["play"]).output().unwrap();
     let said = text(&out);
+    // Not refused for the account: sign-in passes offline (no session), and Play stops at
+    // the next step, the prepared-files check, because this fixture's version was never
+    // prepared.
     assert!(!out.status.success(), "{said}");
-    assert!(said.contains(REFUSED), "{said}");
-    assert!(said.contains("horizon-launcher account sign-in"), "{said}");
-    // Nothing of the game ran, and a refusal doesn't rewrite the accounts.
+    assert!(said.contains("checking prepared files"), "{said}");
+    assert!(
+        said.contains("v2026.10.27.01 is not prepared yet"),
+        "{said}"
+    );
+    assert!(!said.contains(ACCOUNT_REFUSAL), "{said}");
+    assert!(!said.contains("horizon-launcher account sign-in"), "{said}");
+    // Offline means no session file was written, and nothing of the game ran.
     assert!(!root.join("game/sessions").exists());
-    let accounts = std::fs::read_to_string(root.join("launcher/accounts.json")).unwrap();
-    assert!(accounts.contains("Builder_1"), "{accounts}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn prepare_download_explains_the_sign_in_requirement() {
+fn prepare_download_downloads_from_mojang_without_an_owner() {
     let root = home("prepare-download");
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
@@ -77,18 +87,33 @@ fn prepare_download_explains_the_sign_in_requirement() {
     .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
     .output()
     .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(out.stdout.is_empty(), "{}", text(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.4.1 from Mojang."
+    let said = text(&out);
+    // No sign-in refusal: with no owning account at all, Mojang is downloaded from...
+    assert!(said.contains("Downloading 26.4.1 from Mojang"), "{said}");
+    assert!(
+        said.contains("Downloading the 26.4.1 version file from Mojang"),
+        "{said}"
     );
-    assert!(!root.join("launcher/minecraft").exists());
+    assert!(
+        !said.contains(
+            "Sign in with a Microsoft account that owns Minecraft: Java Edition to download"
+        ),
+        "{said}"
+    );
+    // ...into Horizon's own store. Preparation then reaches for this fixture's missing
+    // preparer tool (the bare installed-version folder has none) and stops there: python
+    // exits 2 on the missing script, on every platform.
+    assert!(
+        root.join("launcher/minecraft/versions/26.4.1").is_dir(),
+        "{said}"
+    );
+    assert!(said.contains("prepare_native_client.py"), "{said}");
+    assert_eq!(out.status.code(), Some(2), "{said}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn the_mcp_server_refuses_to_play_without_an_owner() {
+fn the_mcp_server_plays_offline_without_an_owner() {
     let root = home("mcp");
     let mut child = launcher(&root, &["mcp"])
         .stdin(Stdio::piped())
@@ -111,8 +136,14 @@ fn the_mcp_server_refuses_to_play_without_an_owner() {
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .find(|v| v["id"] == 2)
         .expect("a reply to play");
+    // Still an error reply, but not the account refusal: sign-in passed offline and the
+    // play stopped at the prepared-files check, as the CLI's does.
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let said = reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(said.contains(REFUSED), "{said}");
+    assert!(
+        said.contains("v2026.10.27.01 is not prepared yet"),
+        "{said}"
+    );
+    assert!(!said.contains(ACCOUNT_REFUSAL), "{said}");
     let _ = std::fs::remove_dir_all(&root);
 }
