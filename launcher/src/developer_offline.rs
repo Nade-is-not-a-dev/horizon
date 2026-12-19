@@ -152,12 +152,15 @@ mod tests {
     }
 
     #[test]
-    fn account_gate_is_preserved_without_opt_in_and_for_signed_lineage() {
+    fn account_gate_is_open_without_opt_in_and_for_signed_lineage() {
         if let Ok(tag) = std::env::var("OFFLINE_GATE_TEST_TAG") {
             assert!(!enabled(&tag));
+            // Full-offline build: the account gate no longer refuses here; the command
+            // gets past sign-in and stops only at the unprepared-version check.
             let error = crate::backend::client_as(&tag, None).unwrap_err();
+            assert!(error.contains("is not prepared yet"), "{error}");
             assert!(
-                error.contains(crate::i18n::tr(crate::backend::SIGN_IN_HINT)),
+                !error.contains(crate::i18n::tr(crate::backend::SIGN_IN_HINT)),
                 "{error}"
             );
             return;
@@ -178,7 +181,7 @@ mod tests {
             )
             .unwrap();
             let mut child = Command::new(std::env::current_exe().unwrap());
-            child.args(["--include-ignored", "--exact", "developer_offline::tests::account_gate_is_preserved_without_opt_in_and_for_signed_lineage", "--nocapture"])
+            child.args(["--include-ignored", "--exact", "developer_offline::tests::account_gate_is_open_without_opt_in_and_for_signed_lineage", "--nocapture"])
                 .env("OFFLINE_GATE_TEST_TAG", tag)
                 .env("HORIZON_LAUNCHER_HOME", root.path())
                 .env("HORIZON_HOME", root.path().join("game"))

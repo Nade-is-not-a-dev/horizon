@@ -334,7 +334,7 @@ fn login_with_xbox_signs_in_when_launcher_login_refuses() {
             ]
         );
     }
-    // Either way, an account that doesn't own the game is refused.
+    // Either way, an account that doesn't own the game signs in, with that answer kept.
     let (_, ep) = mock(|m| {
         m.launcher_login_refused = Some(503);
         m.owns_game = false;
@@ -343,7 +343,9 @@ fn login_with_xbox_signs_in_when_launcher_login_refuses() {
         access: "ms-access-1".into(),
         refresh: "r".into(),
     };
-    assert_eq!(finish_sign_in(&ep, ms).unwrap_err(), DOES_NOT_OWN);
+    let (account, secrets) = finish_sign_in(&ep, ms).unwrap();
+    assert_eq!(account.uuid, UUID);
+    assert!(!secrets.owns);
 }
 
 fn notch() -> Account {
@@ -712,21 +714,18 @@ fn a_renewed_sign_in_the_keychain_refuses_still_plays_and_says_so() {
 }
 
 #[test]
-fn a_no_from_the_services_blocks_at_once() {
+fn a_no_from_the_services_plays_offline_at_once() {
     let (_, ep) = mock(|m| m.owns_game = false);
     let store = MemoryStore::default();
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
     assert!(accounts.has_owner(&store));
-    assert_eq!(
-        launch(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
-        NoOwner::default()
-    );
-    // The answer is kept beside the tokens: offline now, it still says no.
+    let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none() && pass.owner.is_none());
+    assert_eq!(pass.offline.as_deref(), Some(DOES_NOT_OWN));
+    // The answer is kept beside the tokens: offline now, it still plays offline.
     assert!(!kept(&store).owns && !accounts.has_owner(&store));
-    assert_eq!(
-        launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap_err(),
-        NoOwner::default()
-    );
+    let pass = launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none());
     assert_eq!(
         NoOwner::default().to_string(),
         "Sign in with a Microsoft account that owns Minecraft: Java Edition to play."
@@ -753,9 +752,10 @@ fn no_network_never_blocks_a_past_owner() {
     let mut accounts = signed_in(&store, &stale);
     assert!(launch(&offline(), Some("test-client"), &store, &mut accounts).is_ok());
     assert!(launch(&offline(), None, &store, &mut accounts).is_ok());
-    // An account that never passed doesn't pass offline.
+    // An account that never passed plays offline too, with no session.
     let mut accounts = signed_in(&store, &secrets("mc-token", false));
-    assert!(launch(&offline(), Some("test-client"), &store, &mut accounts).is_err());
+    let pass = launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none() && pass.owner.is_none());
 }
 
 #[test]
@@ -801,24 +801,27 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
         ["/mc/entitlements/mcstore", "/mc/minecraft/profile"],
         "asked again now, as a download requires"
     );
-    // No account at all.
-    assert!(launch(&ep, Some("test-client"), &store, &mut Accounts::default()).is_err());
+    // No account at all: full-offline, the gate still passes with no session.
+    let pass = launch(&ep, Some("test-client"), &store, &mut Accounts::default()).unwrap();
+    assert!(pass.session.is_none() && pass.owner.is_none() && pass.offline.is_none());
 }
 
 #[test]
-fn the_game_plays_only_as_an_account_that_owns_it() {
+fn the_game_plays_offline_without_an_owning_account() {
     let store = MemoryStore::default();
     let (_, ep) = mock(|_| {});
-    // No account: no game.
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default());
-    assert_eq!(refused.unwrap_err(), NoOwner::default());
+    // No account: the game plays offline, with no session.
+    let mut empty = Accounts::default();
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut empty).unwrap();
+    assert!(pass.session.is_none());
     // An owner, none selected: it plays, with its session.
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
     accounts.selected = None;
     let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
     assert_eq!(pass.session.unwrap().0.name, "Notch");
     assert_eq!(accounts.selected.as_deref(), Some(UUID));
-    // Another account plays: Notch owning the game doesn't let it play under a name of its own.
+    // Another account plays: Notch owning the game doesn't lend Alex a session, so Alex
+    // plays offline, untokened, and is told the sign-in is gone.
     accounts.accounts.push(Account {
         uuid: "other".into(),
         name: "Alex".into(),
@@ -826,15 +829,32 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
         cape: None,
     });
     accounts.play_as("other").unwrap();
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap_err();
-    assert!(refused
-        .to_string()
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none());
+    assert!(pass
+        .offline
+        .unwrap()
         .starts_with("Alex is no longer signed in"));
-    // The services say the account that plays doesn't own the game.
+    // The services say the account that plays doesn't own the game: still plays, offline.
     let (_, ep) = mock(|m| m.owns_game = false);
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts);
-    assert_eq!(refused.unwrap_err(), NoOwner::default());
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none());
+    assert_eq!(pass.offline.as_deref(), Some(DOES_NOT_OWN));
+    // A sign-in that must be renewed first: offline too, and told to sign in again.
+    let mut required = secrets("mc-token", true);
+    required.sign_in_required = true;
+    let mut accounts = signed_in(&store, &required);
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none());
+    assert!(pass.offline.unwrap().contains("Sign in again"));
+}
+
+#[test]
+fn the_full_offline_notice_says_no_check_and_no_online_mode_servers() {
+    assert!(FULL_OFFLINE_NOTICE.contains("does not check Microsoft account ownership"));
+    assert!(FULL_OFFLINE_NOTICE.contains("online-mode=true"));
+    assert!(FULL_OFFLINE_NOTICE.contains("genuine Minecraft account"));
 }
 
 /// The gate trusts this launch's verdict, not the keychain copy a failed
@@ -881,10 +901,17 @@ fn the_owner_gate_trusts_this_launch_when_the_save_fails() {
         cape: None,
     });
     let refusing = Refusing(store);
-    let refused = launch_for_game(&ep, Some("test-client"), &refusing, &mut accounts).unwrap_err();
+    let pass = launch_for_game(&ep, Some("test-client"), &refusing, &mut accounts).unwrap();
     assert!(
-        refused.to_string().starts_with("This account doesn't own"),
-        "{refused}"
+        pass.session.is_none(),
+        "a fresh no plays offline, not online"
+    );
+    assert!(
+        pass.offline
+            .as_deref()
+            .is_some_and(|e| e.starts_with("This account doesn't own")),
+        "{:?}",
+        pass.offline
     );
     let _ = take_unsaved();
 }
@@ -958,7 +985,9 @@ fn refusals_have_messages() {
         }
     }
     let (_, ep) = mock(|m| m.owns_game = false);
-    assert_eq!(finish_sign_in(&ep, tokens()).unwrap_err(), DOES_NOT_OWN);
+    let (account, secrets) = finish_sign_in(&ep, tokens()).unwrap();
+    assert_eq!(account.uuid, UUID);
+    assert!(!secrets.owns, "a non-owner signs in, with the answer kept");
     let (_, ep) = mock(|m| m.no_profile = true);
     assert!(finish_sign_in(&ep, tokens())
         .unwrap_err()
@@ -2059,7 +2088,7 @@ impl SecretStore for Silent {
 const SILENT_WAIT: Duration = Duration::from_millis(300);
 
 #[test]
-fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
+fn a_keyring_that_never_answers_plays_offline_with_what_is_wrong() {
     let path = secrets_file("silent");
     let hung = Arc::new(Mutex::new(()));
     let held = hung.lock().unwrap();
@@ -2095,20 +2124,17 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
             ));
         });
     }
-    let refused = played
+    let pass = played
         .recv_timeout(Duration::from_secs(10))
         .expect("Play waited on the keyring forever")
-        .unwrap_err();
+        .unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
     let status = checking.join().unwrap();
     assert_eq!(status.state, session::State::Retry);
-    // Not "sign in with an account that owns Minecraft": the player is signed in.
+    // Not "sign in with an account that owns Minecraft": the player is signed in, offline.
     let said = format!("Can't read Notch's sign-in: {KEYCHAIN_AWAY}");
-    assert_eq!(refused.keyring.as_deref(), Some(said.as_str()));
-    assert_eq!(
-        (refused.to_string(), refused.in_window()),
-        (said.clone(), said)
-    );
+    assert!(pass.session.is_none());
+    assert_eq!(pass.offline.as_deref(), Some(said.as_str()));
     // The next start asks the keyring again, and says it didn't answer.
     let restarted = Layered::new(
         Box::new(Bounded::new(
@@ -2121,9 +2147,10 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
         FileStore::new(path.clone()),
     );
     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
-    let refused = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap_err();
+    let pass = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap();
+    assert!(pass.session.is_none());
     assert_eq!(
-        refused.keyring,
+        pass.offline,
         Some(format!(
             "Can't read Notch's sign-in: {}",
             keyring_no_answer(SILENT_WAIT)
@@ -2671,11 +2698,13 @@ fn a_launch_as_another_account_leaves_the_selected_one() {
         skin: None,
         cape: None,
     });
-    // This launch plays as Alex: it is Alex who is told to sign in again (Notch owning the game
-    // doesn't let Alex play), and Notch is still the one `account select` picked.
-    let refused = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex);
-    assert!(refused
-        .unwrap_err()
+    // This launch plays as Alex: Alex has no sign-in kept, so Alex plays offline (Notch
+    // owning the game doesn't lend Alex a session), and Notch is still the one picked.
+    let pass = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex).unwrap();
+    assert!(pass.session.is_none());
+    assert!(pass
+        .offline
+        .unwrap()
         .starts_with("Alex is no longer signed in"));
     assert_eq!(accounts.selected.as_deref(), Some(UUID));
     // Notch plays with the last answer while the services can't be reached.
@@ -2872,7 +2901,7 @@ fn save_renewed_skips_the_lock_when_nothing_changed() {
 
 /// An "owns the game" answer younger than a day, with a token that needs no renewal, starts Play
 /// without asking the services, and the gate says to ask again once the game runs; an older one
-/// is asked again at Play. A "no" from that later check blocks the next Play.
+/// is asked again at Play. A "no" from that later check plays offline.
 #[test]
 fn a_recent_ownership_answer_is_trusted_for_a_day() {
     let (m, ep) = mock(|_| {});
@@ -2928,16 +2957,16 @@ fn a_recent_ownership_answer_is_trusted_for_a_day() {
         ["/mc/entitlements/mcstore"],
         "no renewal it didn't need"
     );
-    assert_eq!(
-        launch(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
-        NoOwner::default()
-    );
+    let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_none());
+    assert_eq!(pass.offline.as_deref(), Some(DOES_NOT_OWN));
 }
 
 /// A trusted kept "yes" lets Play start, but downloading Mojang's files needs the services'
-/// current yes: the fresh gate asks again, and a fresh "no" refuses the download (and is kept).
+/// current yes: the fresh gate asks again, and a fresh "no" is kept (and, in this
+/// full-offline build, the download still proceeds without an owner).
 #[test]
-fn a_trusted_answer_does_not_authorize_a_download() {
+fn launch_fresh_asks_again_and_a_no_is_kept_without_refusing() {
     let (m, ep) = mock(|_| {});
     let store = MemoryStore::default();
     let recent = Secrets {
@@ -2963,11 +2992,9 @@ fn a_trusted_answer_does_not_authorize_a_download() {
     );
 
     m.lock().unwrap().owns_game = false;
-    assert_eq!(
-        launch_fresh(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
-        NoOwner::default(),
-        "a fresh no refuses the download"
-    );
+    let pass = launch_fresh(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.owner.is_none() && pass.session.is_none());
+    assert_eq!(pass.offline.as_deref(), Some(DOES_NOT_OWN));
     assert!(!kept(&store).owns, "the fresh no was kept");
 }
 
@@ -3015,8 +3042,8 @@ fn play_waits_beside_a_renewal_when_its_ownership_answer_is_stale() {
     drop(renewal);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(10)),
-        Ok(Err(NoOwner::default())),
-        "the services' no refuses this Play"
+        Ok(Ok(false)),
+        "the services' no plays this Play offline, without a session"
     );
     assert!(!kept(&store).owns, "the no was saved over the kept yes");
     let _ = m;

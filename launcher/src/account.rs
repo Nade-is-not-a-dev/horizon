@@ -6,9 +6,9 @@
 //! reads once (`--session-file`), never on its command line. Tokens never reach logs, errors or
 //! output.
 //!
-//! The owner gate ([`launch`]): the launcher starts the game only while an account in it owns
-//! Minecraft: Java Edition, as other launchers do, and the game plays as the selected account.
-//! The game binary itself, its harnesses and the servers don't go through the launcher's gate.
+//! The launch gate ([`launch`]): this full-offline build starts the game with or without an
+//! owning account — with the selected account's session when it has a valid one, offline
+//! otherwise. The game binary itself, its harnesses and the servers don't go through it.
 //!
 //! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
 //! build time, or at run time to override it. Without one, sign-in says it is not configured.
@@ -29,6 +29,8 @@ pub const NOT_CONFIGURED: &str = "This build of the launcher has no Microsoft si
 pub const NEEDS_OWNER: &str =
     "Sign in with a Microsoft account that owns Minecraft: Java Edition to play";
 const DOES_NOT_OWN: &str = "This account doesn't own Minecraft: Java Edition.";
+/// What the window shows on every start in this full-offline build: no account is checked.
+pub const FULL_OFFLINE_NOTICE: &str = "Full-offline build: this launcher does not check Microsoft account ownership, and servers with online-mode=true cannot be joined without a genuine Minecraft account.";
 const NO_PROFILE: &str =
     "This account has no Minecraft profile yet. Create one at minecraft.net, then sign in again.";
 const OTHER_PROFILE: &str =
@@ -41,8 +43,8 @@ const RENEW_BEFORE: u64 = 3600;
 /// Play seldom has to (`session::renew_ahead`).
 pub const RENEW_AHEAD: u64 = 6 * 3600;
 /// How long the services' "owns the game" answer lets Play start without asking them again.
-/// The launcher asks again in the background once the game runs; a "no" then blocks the next
-/// Play, never the running game.
+/// The launcher asks again in the background once the game runs; a "no" then plays offline
+/// at the next Play, never stopping the running game.
 const OWNERSHIP_TRUSTED: u64 = 24 * 3600;
 
 /// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
@@ -908,28 +910,25 @@ pub fn finish_sign_in_with_progress(
 ) -> Result<(Account, Secrets), String> {
     let mc = minecraft_login(ep, &ms.access, progress)?;
     progress(session::Phase::Ownership);
-    if !owns_game(ep, &mc.token)
-        .map_err(|e| e.into_message("Could not check which games this account owns."))?
-    {
-        return Err(DOES_NOT_OWN.into());
-    }
+    let owns = owns_game(ep, &mc.token)
+        .map_err(|e| e.into_message("Could not check which games this account owns."))?;
     progress(session::Phase::Profile);
     let account = profile(ep, &mc.token)
         .map_err(|e| e.into_message("Could not read the Minecraft profile."))?
         .ok_or(NO_PROFILE)?;
-    Ok((account, Secrets::new(ms.refresh, mc)))
+    Ok((account, Secrets::new(ms.refresh, mc, owns)))
 }
 
 impl Secrets {
-    /// A sign-in that just passed the ownership check.
-    fn new(refresh_token: String, mc: Minecraft) -> Self {
+    /// A sign-in that just asked the services whether the account owns the game.
+    fn new(refresh_token: String, mc: Minecraft, owns: bool) -> Self {
         Self {
             refresh_token,
             sign_in_required: false,
             minecraft_token: mc.token,
             minecraft_expires_at: mc.expires_at,
             xuid: mc.xuid,
-            owns: true,
+            owns,
             owns_checked_at: now(),
         }
     }
@@ -998,7 +997,7 @@ fn renew_secrets(
     *secrets = Secrets {
         owns: secrets.owns,
         owns_checked_at: secrets.owns_checked_at,
-        ..Secrets::new(secrets.refresh_token.clone(), mc)
+        ..Secrets::new(secrets.refresh_token.clone(), mc, secrets.owns)
     };
     Ok(())
 }
@@ -2441,10 +2440,11 @@ fn unsaved_notice(name: &str, error: &str) -> String {
     )
 }
 
-/// The owner gate: the game starts only while an account in the launcher owns Minecraft: Java
-/// Edition. The accounts are asked again, the selected one first, until one owns it; each keeps
-/// the answer in the keychain. An account that gets no answer (no network) keeps its last one, so
-/// being offline never blocks a player who passed before, while "doesn't own" blocks at once.
+/// The launch gate: in this full-offline build the game starts whether or not an account in
+/// the launcher owns Minecraft: Java Edition. The accounts are asked again, the selected one
+/// first, until one owns it; each keeps the answer in the keychain. An account that gets no
+/// answer (no network) keeps its last one, so being offline never blocks a player who passed
+/// before, while "doesn't own" now plays offline at once instead of blocking.
 /// An answer younger than a day, with a token that needs no renewal, is not asked again
 /// ([`Secrets::trusted_at`]): the caller asks once the game runs ([`Launch::recheck`]).
 /// The gate waits for another account operation (a renewal in the background) unless the kept
@@ -2461,8 +2461,9 @@ pub fn launch(
 }
 
 /// [`launch`], asking the services now even when a kept answer is trusted: a trusted answer
-/// lets Play start, but only a current "owns the game" authorizes downloading Mojang's files
-/// (`Launch::owner`), so a download waits for another account operation and asks afresh.
+/// lets Play start with its session, and only a current "owns the game" is recorded as the
+/// fresh download owner (`Launch::owner`, named in the download log line), so a download
+/// waits for another account operation and asks afresh. No owner still downloads.
 pub fn launch_fresh(
     ep: &Endpoints,
     client_id: Option<&str>,
@@ -2484,7 +2485,6 @@ fn launch_inner(
     order.sort_by_key(|a| Some(&a.uuid) != selected.as_ref());
     let mut pass = Launch::default();
     let mut owned = false;
-    let mut unreadable = None;
     for account in order {
         if owned {
             break;
@@ -2512,17 +2512,16 @@ fn launch_inner(
         let read = match kept {
             Ok(text) => text.and_then(|s| serde_json::from_str::<Secrets>(&s).ok()),
             Err(why) => {
-                // Not "signed out": the keyring didn't say (#12179). With no owner, the refusal
-                // says this instead.
+                // Not "signed out": the keyring didn't say (#12179); the launch plays
+                // offline and says this.
                 let said = crate::i18n::trf(
                     "Can't read {name}'s sign-in: {why}",
                     &[("name", &account.name), ("why", &why)],
                 );
                 log_line(format_args!("Horizon: {said}"));
                 if plays {
-                    pass.offline = Some(said.clone());
+                    pass.offline = Some(said);
                 }
-                unreadable = Some(said);
                 continue;
             }
         };
@@ -2550,8 +2549,8 @@ fn launch_inner(
                     pass.session = Some((kept.clone(), secrets.clone()));
                     pass.recheck = Some(kept.uuid.clone());
                 }
-                // Not the download owner: only a current "owns" ([`Check::Owns`]) authorizes
-                // downloading Mojang's files; the kept answer only lets Play start.
+                // A trusted kept answer plays with its session; it is not the fresh
+                // download owner, which only a current "owns" ([`Check::Owns`]) records.
                 (None, secrets)
             }
             Check::Owns(renewed, secrets) => {
@@ -2581,18 +2580,16 @@ fn launch_inner(
             }
         }
     }
-    if owned {
-        Ok(pass)
-    } else {
-        Err(NoOwner {
-            keyring: unreadable,
-        })
-    }
+    // Full-offline build: no owner is required. `pass.session` is set only when the playing
+    // account answered or trusted as owning; otherwise the game starts offline
+    // (`pass.offline` says why). `owned` only stops the search once an owner was found.
+    Ok(pass)
 }
 
-/// The owner gate before the game starts: [`launch`], where the account that plays (the selected
-/// one, else the first) must own the game itself, by the services' answer or, when they can't be
-/// asked, its last one. Never another account's ownership for a name of its own.
+/// The launch gate before the game starts: [`launch`]. In this full-offline build it never
+/// refuses: the account that plays (the selected one, else the first) brings its session when
+/// it owns the game by the services' answer or a trusted kept answer, and plays offline
+/// otherwise. Never another account's session for a name of its own.
 pub fn launch_for_game(
     ep: &Endpoints,
     client_id: Option<&str>,
@@ -2602,26 +2599,11 @@ pub fn launch_for_game(
     if accounts.selected().is_none() {
         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
     }
-    let pass = launch(ep, client_id, store, accounts)?;
-    // This pass's verdict first: a session means the services just said the
-    // selected account owns it (its save may have failed — the pass already
-    // carries that warning), and a DOES_NOT_OWN reason blocks even if the
-    // cached copy still says otherwise. Only with no answer from the services
-    // does the stored last answer decide, as before.
-    let owns = pass.session.is_some()
-        || (pass.offline.as_deref() != Some(DOES_NOT_OWN)
-            && accounts
-                .selected()
-                .and_then(|a| secrets_in(store, &a.uuid))
-                .is_some_and(|s| s.owns));
-    if owns {
-        Ok(pass)
-    } else {
-        // Why that account can't play (it doesn't own the game, signed out, an unread keyring).
-        Err(NoOwner {
-            keyring: pass.offline,
-        })
-    }
+    // Never refused for ownership: the pass carries a session only when the playing account
+    // owns the game (just asked, or a trusted kept answer); in every other case — no account,
+    // not an owner, a sign-in that needs renewing, an unread keyring — the game starts
+    // offline, without `--session-file`, and `pass.offline` says why.
+    launch(ep, client_id, store, accounts)
 }
 
 /// Write the session for the game, readable by this user only, in a fresh file it deletes

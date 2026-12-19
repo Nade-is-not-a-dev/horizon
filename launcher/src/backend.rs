@@ -2369,9 +2369,10 @@ fn preparer_binary(dir: &Path) -> Option<PathBuf> {
     binary.is_file().then_some(binary)
 }
 
-/// Downloads the pinned version from Mojang into `dir` when an account in the launcher owns
-/// Minecraft (asked again now), else says what signing in would do, as the last line of the
-/// not-found error.
+/// Downloads the pinned version from Mojang into `dir`. This full-offline build needs no
+/// owning account: the fresh pass only renews accounts and names a fresh owner in the log
+/// when there is one. A failed download with no fresh owner stays `Unavailable`, so a
+/// preparation can still fall back to a borrowed launcher folder.
 fn download_for_owner(
     pins: &sources::Pins,
     dir: &Path,
@@ -2380,8 +2381,8 @@ fn download_for_owner(
     log: &dyn Fn(String),
 ) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it, not only the one that plays; a kept
-    // trusted answer lets Play start but does not authorize a download, so ask afresh.
+    // Any account may download it, not only the one that plays; asking afresh still records
+    // a fresh owner for the log line, and renews the accounts either way.
     let pass = account::launch_fresh(
         &account::Endpoints::live(),
         account::client_id().as_deref(),
@@ -2512,19 +2513,25 @@ pub fn java_game(
     )
 }
 
-/// What [`download_for_owner`] does with the owner gate's answer: Mojang's files only for its
-/// `owner`, an account the services said owns the game just now.
+/// What [`download_for_owner`] does with the launch pass: Mojang's files either way in this
+/// full-offline build; a fresh `owner` (an account the services said owns the game just now)
+/// is only named in the log and the failure line.
 fn download_for(
     pins: &sources::Pins,
     dir: &Path,
     pass: Result<account::Launch, account::NoOwner>,
-    signed_in: bool,
+    _signed_in: bool,
     fetch: sources::Fetch,
     cancel: &AtomicBool,
     log: &dyn Fn(String),
 ) -> Result<(), String> {
     let v = &pins.version;
-    match pass {
+    let os = match sources::Os::current() {
+        sources::Os::Linux => "linux",
+        sources::Os::MacOs => "osx",
+        sources::Os::Windows => "windows",
+    };
+    let for_owner = match pass {
         Ok(account::Launch {
             owner: Some((owner, _)),
             ..
@@ -2533,31 +2540,17 @@ fn download_for(
             log(format!(
                 "{name} owns Minecraft: downloading {v} from Mojang"
             ));
-            let os = match sources::Os::current() {
-                sources::Os::Linux => "linux",
-                sources::Os::MacOs => "osx",
-                sources::Os::Windows => "windows",
-            };
-             mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log).map_err(|e| {
-                 format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
-             })
+            format!(" for {name}")
         }
-        // An owner by its last answer, who can't be asked now.
-        Ok(pass) => Err(format!(
-            "\n  • Downloading {v} from Mojang needs your Microsoft account, which could not be \
-             checked: {}",
-            pass.offline.unwrap_or_default()
-        )),
-        Err(_) if signed_in => Err(
-            "\n  • No signed-in account owns Minecraft: Java Edition, so Horizon can't download it."
-                .into(),
-        ),
-        Err(_) => Err(crate::i18n::trf(
-            "\n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
-             {version} from Mojang.",
-            &[("version", v)],
-        )),
-    }
+        // No fresh owner (no account, not an owner, or not asked in time): download anyway.
+        _ => {
+            log(format!("Downloading {v} from Mojang"));
+            String::new()
+        }
+    };
+    mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log).map_err(|e| {
+        format!("\n  • Horizon tried to download {v} from Mojang{for_owner}, but: {e}")
+    })
 }
 
 /// The folder of the Microsoft Store's Minecraft Launcher (the one Windows offers, and the Xbox
@@ -6100,11 +6093,11 @@ mod tests {
         }
     }
 
-    /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
-    /// account the services said owns the game: never without one, and never past the gate by
-    /// the developer option (`Settings::dev_offline`), whose pass has no owner.
+    /// Mojang's game files (client jar, libraries, assets) are downloaded in this
+    /// full-offline build with no owning account at all — the developer-offline passes, and
+    /// every non-owner pass, ask Mojang the same way.
     #[test]
-    fn mojang_downloads_only_for_an_owner() {
+    fn mojang_downloads_without_an_owner() {
         let dir = std::env::temp_dir().join(format!("horizon-owner-only-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let pins = sources::Pins::read(&serde_json::json!({ "minecraft": {
@@ -6120,38 +6113,20 @@ mod tests {
         };
         let log = |_: String| {};
         let cancel = AtomicBool::new(false);
-        let refused = download_for(
-            &pins,
-            &dir,
-            Err(account::NoOwner::default()),
-            false,
-            &fetch,
-            &cancel,
-            &log,
-        )
-        .unwrap_err();
-        // Ordinary prepare appends the refusal to the missing-Minecraft diagnostic.
-        let diagnostic = sources::not_found(&pins.version, &[], Path::new("chosen")) + &refused;
-        let (_, remedies) = diagnostic.split_once("\nTo fix it:").unwrap();
-        assert_eq!(
-            remedies,
-            "\n  • Play 26.3 once in the official Minecraft launcher, or in Prism Launcher, \
-             MultiMC, the Modrinth App, ATLauncher, GDLauncher or Dawn Client, then prepare again.\
-             \n  • Or choose the folder where your launcher keeps Minecraft 26.3 (Minecraft \
-             folder › Choose… in the launcher, --minecraft on the command line).\
-             \n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
-             26.3 from Mojang."
-        );
         let no_owner = || Ok(account::Launch::default());
         for (pass, signed_in) in [
             (Err(account::NoOwner::default()), true),
             (no_owner(), false),
             (no_owner(), true),
         ] {
+            // Every pass attempts Mojang (and fails here, without network).
             assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &cancel, &log).is_err());
         }
-        assert!(asked.lock().unwrap().is_empty());
-        assert!(!dir.exists());
+        assert!(
+            !asked.lock().unwrap().is_empty(),
+            "Mojang was asked with no owner"
+        );
+        let _ = fs::remove_dir_all(&dir);
         // An owner: Mojang is asked (and the download fails here, without network).
         let owner = account::Account {
             uuid: "069a79f444e94726a5befca90e38aaf5".into(),
@@ -6171,7 +6146,7 @@ mod tests {
         assert!(!asked.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
 
-        // A store that lacks assets is not filled for a non-owner either: nothing is asked.
+        // A store that lacks assets is filled for a non-owner too: Mojang is asked.
         fs::create_dir_all(dir.join("assets/indexes")).unwrap();
         fs::write(
             dir.join("assets/indexes/34.json"),
@@ -6182,7 +6157,10 @@ mod tests {
         for (pass, signed_in) in [(Err(account::NoOwner::default()), true), (no_owner(), true)] {
             assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &cancel, &log).is_err());
         }
-        assert!(asked.lock().unwrap().is_empty());
+        assert!(
+            !asked.lock().unwrap().is_empty(),
+            "a non-owner pass still asks Mojang"
+        );
         let _ = fs::remove_dir_all(&dir);
 
         // In the sources: one call downloads the game, in `download_for`, and the only caller

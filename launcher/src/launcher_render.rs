@@ -370,6 +370,7 @@ impl Render for Launcher {
             .relative()
             .size_full()
             .children(titlebar::render(&t, window))
+            .child(self.full_offline_banner())
             .children(self.settings_save_notice(cx))
             .child(root.flex_1().min_h_0())
             .children(titlebar::resize_handles(window))
@@ -390,6 +391,22 @@ pub(crate) struct Pushed {
 }
 
 impl Launcher {
+    /// The full-offline notice under the title bar, shown on every start in this build: no
+    /// Microsoft account ownership is checked, and online-mode servers need a real account.
+    pub(crate) fn full_offline_banner(&self) -> Div {
+        let t = self.theme;
+        div()
+            .flex_none()
+            .px(px(theme::PAGE_GUTTER))
+            .py(px(8.))
+            .child(
+                crate::plate::plate(&t.night).px(px(12.)).py(px(8.)).child(
+                    shell::text(theme::night::CAPTION, t.ink_soft)
+                        .child(tr(account::FULL_OFFLINE_NOTICE)),
+                ),
+            )
+    }
+
     /// `horizon-launcher benchmark`: scroll the page a little on every frame, back to the top at
     /// the bottom, so the frame times measure scrolling.
     pub(crate) fn bench_scroll(&mut self, window: &mut Window) {

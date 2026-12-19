@@ -5,12 +5,12 @@
 use super::*;
 
 impl Launcher {
-    /// Whether the screen covers the window: no owner, and either Play was refused or the player
-    /// hasn't read it yet. The data question comes first.
+    /// Whether the screen covers the window. This full-offline build never gates on
+    /// ownership, so the screen shows only for a sign-in opened from here (its code on
+    /// screen), never at start-up just because no account owns the game; the notice banner
+    /// in the frame says that instead. The data question comes first.
     pub(crate) fn asking_owner(&self) -> bool {
-        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
-            && (self.owner == Some(false) || sign_in_preview())
-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
+        (sign_in_preview() || (self.owner_screen_open && self.sign_in.is_some()))
             && !self.asking_consent()
     }
 
