@@ -37,13 +37,13 @@ jobs:
         run: cargo build --release --locked
       - name: Smoke test the version
         shell: bash
-        run: ./target/release/horizon-launcher.exe --version
+        run: ./launcher/target/release/horizon-launcher.exe --version
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist -Force | Out-Null
-          Copy-Item target/release/horizon-launcher.exe dist/
-          Copy-Item target/release/horizon-launcher.exe dist/horizon-launcher-setup.exe
+          Copy-Item launcher/target/release/horizon-launcher.exe dist/
+          Copy-Item launcher/target/release/horizon-launcher.exe dist/horizon-launcher-setup.exe
           Compress-Archive -Path dist/* -DestinationPath horizon-launcher-windows-x64.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
