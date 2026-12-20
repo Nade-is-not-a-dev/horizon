@@ -4,6 +4,8 @@ name: full-offline build
 # from the full-offline branch; the artifact is the artifact every other build produces for
 # Windows x64 (the launcher zip plus the setup executable), uploaded for download.
 on:
+  push:
+    branches: [full-offline]
   workflow_dispatch:
     inputs:
       version:
@@ -29,8 +31,8 @@ jobs:
       - name: Build the launcher (release)
         working-directory: launcher
         env:
-          HORIZON_LAUNCHER_VERSION: ${{ inputs.version }}
-          HORIZON_LAUNCHER_TAG: launcher@${{ inputs.version }}
+          HORIZON_LAUNCHER_VERSION: ${{ inputs.version || '0.2.112' }}
+          HORIZON_LAUNCHER_TAG: launcher@${{ inputs.version || '0.2.112' }}
         shell: bash
         run: cargo build --release --locked
       - name: Smoke test the version
