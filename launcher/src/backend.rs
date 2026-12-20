@@ -4417,9 +4417,12 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
     }
 }
 
-/// Development builds and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves.
+/// This full-offline build never replaces itself, in any build mode and whether or not
+/// `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set: the official release channel would overwrite
+/// it with the gated upstream launcher. Every replacement path asks here first (the GUI's
+/// stage/apply/on-close handoff, the minimum-version restart, and the CLI `update`).
 pub fn self_update_allowed() -> bool {
-    !cfg!(debug_assertions) && std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
+    false
 }
 
 /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
@@ -7775,6 +7778,19 @@ pub fn {f}("
         child.wait().unwrap();
         drop(child);
         assert!(!process_alive(pid));
+    }
+
+    /// This full-offline build never replaces itself with the official launcher, in any
+    /// build mode and whether or not `HORIZON_LAUNCHER_NO_SELF_UPDATE` is set.
+    #[test]
+    fn self_update_is_off_in_this_full_offline_build() {
+        let saved = std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE");
+        std::env::remove_var("HORIZON_LAUNCHER_NO_SELF_UPDATE");
+        let allowed = self_update_allowed();
+        if let Some(value) = saved {
+            std::env::set_var("HORIZON_LAUNCHER_NO_SELF_UPDATE", value);
+        }
+        assert!(!allowed);
     }
 
     /// A launcher whose folder takes no new file (a disk image, macOS's translocated copy of an
