@@ -1,0 +1,51 @@
+name: full-offline build
+# Fork-only workflow: builds the full-offline Windows x64 launcher directly, without the
+# upstream launcher workflow's per-test step or its 40-minute job timeout. Trigger it by hand
+# from the full-offline branch; the artifact is the artifact every other build produces for
+# Windows x64 (the launcher zip plus the setup executable), uploaded for download.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Launcher version baked into the build
+        type: string
+        default: "0.2.112"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      HORIZON_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the launcher (release)
+        working-directory: launcher
+        env:
+          HORIZON_LAUNCHER_VERSION: ${{ inputs.version }}
+          HORIZON_LAUNCHER_TAG: launcher@${{ inputs.version }}
+        shell: bash
+        run: cargo build --release --locked
+      - name: Smoke test the version
+        shell: bash
+        run: ./target/release/horizon-launcher.exe --version
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist -Force | Out-Null
+          Copy-Item target/release/horizon-launcher.exe dist/
+          Copy-Item target/release/horizon-launcher.exe dist/horizon-launcher-setup.exe
+          Compress-Archive -Path dist/* -DestinationPath horizon-launcher-windows-x64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: horizon-launcher-windows-x64
+          path: |
+            horizon-launcher-windows-x64.zip
+            dist/horizon-launcher-setup.exe
